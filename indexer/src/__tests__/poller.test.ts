@@ -712,3 +712,107 @@ describe('startPolling — hash fetch failure', () => {
     expect(hashAdvanceUpdate?.[0].data).not.toHaveProperty('lastLedgerHash');
   }, 8000);
 });
+
+// ── RPC timeouts / connection drops (#565) ────────────────────────────────────
+
+describe('startPolling — RPC timeout and connection drop resilience', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.env.MARKETPLACE_CONTRACT_ID = 'CTEST';
+  });
+
+  afterEach(() => {
+    delete process.env.MARKETPLACE_CONTRACT_ID;
+  });
+
+  it('does not crash when getLatestLedger times out, and retries on the next cycle', async () => {
+    const networkLatest = 1000;
+
+    mockPrisma.syncState.upsert
+      // First call: getLatestLedger will fail — poller should swallow it and back off
+      .mockResolvedValueOnce({ id: 1, lastLedger: 10, lastLedgerHash: null })
+      // Second call: normal cycle so we can observe recovery
+      .mockResolvedValue({ id: 1, lastLedger: 10, lastLedgerHash: null });
+
+    mockPrisma.syncState.update.mockResolvedValue({
+      id: 1,
+      lastLedger: networkLatest - 2,
+      lastLedgerHash: null,
+    });
+
+    vi.resetModules();
+    const { startPolling: freshStart } = await import('../poller');
+    const sdkMod = await import('@stellar/stellar-sdk');
+
+    let callCount = 0;
+    vi.spyOn(sdkMod.rpc.Server.prototype, 'getLatestLedger').mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.reject(new Error('ETIMEDOUT'));
+      }
+      return Promise.resolve({ sequence: networkLatest } as any);
+    });
+    vi.spyOn(sdkMod.rpc.Server.prototype, 'getEvents')
+      .mockResolvedValue({ events: [], latestLedger: networkLatest } as any);
+    vi.spyOn(sdkMod.rpc.Server.prototype, 'getLedgers')
+      .mockResolvedValue({ ledgers: [{ hash: 'h1', sequence: networkLatest - 2 }] } as any);
+
+    freshStart().catch(() => {});
+
+    // After the first-cycle timeout the poller backs off and retries.
+    // Wait until syncState.update is called — that only happens on a successful cycle.
+    await vi.waitFor(() => {
+      expect(mockPrisma.syncState.update).toHaveBeenCalled();
+    }, { timeout: 10_000 });
+
+    // The poller must have tried getLatestLedger more than once (i.e. it retried)
+    expect(callCount).toBeGreaterThan(1);
+  }, 15_000);
+
+  it('does not skip ledgers when getEvents throws a connection error', async () => {
+    const networkLatest = 800;
+    const lastIndexed = 790;
+    const expectedNextLedger = lastIndexed + 1;
+
+    mockPrisma.syncState.upsert
+      .mockResolvedValueOnce({ id: 1, lastLedger: lastIndexed, lastLedgerHash: null })
+      .mockResolvedValue({ id: 1, lastLedger: lastIndexed, lastLedgerHash: null });
+
+    mockPrisma.syncState.update.mockResolvedValue({
+      id: 1,
+      lastLedger: networkLatest - 2,
+      lastLedgerHash: null,
+    });
+
+    vi.resetModules();
+    const { startPolling: freshStart } = await import('../poller');
+    const sdkMod = await import('@stellar/stellar-sdk');
+
+    vi.spyOn(sdkMod.rpc.Server.prototype, 'getLatestLedger')
+      .mockResolvedValue({ sequence: networkLatest } as any);
+
+    let getEventsCallCount = 0;
+    const capturedStartLedgers: number[] = [];
+    vi.spyOn(sdkMod.rpc.Server.prototype, 'getEvents').mockImplementation(({ startLedger }: any) => {
+      getEventsCallCount += 1;
+      capturedStartLedgers.push(startLedger);
+      if (getEventsCallCount === 1) {
+        return Promise.reject(new Error('ECONNRESET'));
+      }
+      return Promise.resolve({ events: [], latestLedger: networkLatest } as any);
+    });
+    vi.spyOn(sdkMod.rpc.Server.prototype, 'getLedgers')
+      .mockResolvedValue({ ledgers: [{ hash: 'h2', sequence: networkLatest - 2 }] } as any);
+
+    freshStart().catch(() => {});
+
+    // Wait until the poller completes a successful cycle (syncState.update called)
+    await vi.waitFor(() => {
+      expect(mockPrisma.syncState.update).toHaveBeenCalled();
+    }, { timeout: 10_000 });
+
+    // Both attempts must have started from the same ledger — no ledger was skipped
+    const uniqueStartLedgers = [...new Set(capturedStartLedgers)];
+    expect(uniqueStartLedgers).toEqual([expectedNextLedger]);
+  }, 15_000);
+});

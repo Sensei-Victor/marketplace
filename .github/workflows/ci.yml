@@ -46,7 +46,7 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
       - name: Cache NPM dependencies
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: frontend/afristore-app/node_modules
           key: ${{ runner.os }}-node-${{ matrix.node-version }}-${{ hashFiles('frontend/afristore-app/package-lock.json') }}
@@ -79,7 +79,7 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
       - name: Cache NPM dependencies
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: indexer/node_modules
           key: ${{ runner.os }}-indexer-${{ matrix.node-version }}-${{ hashFiles('indexer/package-lock.json') }}
@@ -96,4 +96,4 @@ jobs:
         working-directory: indexer
       - name: Run Tests
         run: npm run test
-        working-directory: indexer
+        working-directory: indexer
